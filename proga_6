@@ -1,0 +1,277 @@
+import numpy as np
+
+
+# 1
+
+s_dtype = np.dtype([
+    ('ts', 'int64'), # время замера
+    ('ch_id', 'int64'), # ID канала
+    ('viewers', 'int64'), # количество зрителей
+    ('bit', 'float32'), # битрейт потока, Мбит/с
+    ('drops', 'float32'), # потери пакетов, %
+    ('eng', 'float32') # индекс вовлечённости
+])
+
+data = np.genfromtxt( # читаем csv
+    "/content/data_variant_51.csv",
+    delimiter=',',
+    names=True,
+    dtype=s_dtype,
+    encoding='utf-8',
+    invalid_raise=False
+)
+
+# количество строк
+print("Количество строк:", len(data))
+
+# объем памяти
+print("Память в байтах:", data.nbytes)
+print("Память в МБ:", data.nbytes / (1024 ** 2))
+
+
+
+# 2
+
+for column in ['bit', 'drops', 'eng']: # проверка float полей
+
+    values = data[column]
+
+    nan_count = np.isnan(values).sum()
+    inf_count = np.isinf(values).sum()
+
+    percent = ((nan_count + inf_count) / len(values)) * 100
+
+    print(f'\nПоле: {column}')
+    print(f'NaN: {nan_count}')
+    print(f'Inf: {inf_count}')
+    print(f'Процент: {percent:.2f}%')
+
+    if percent > 3:
+        print("WARNING")
+
+# сохранение массива
+np.save('binary_51.npy', data)
+
+# обрезка выбросов
+data['drops'] = np.clip(data['drops'], 0, 100)
+data['bit'] = np.clip(data['bit'], 0, 50)
+
+print("Очистка завершена")
+
+
+
+# 3
+
+# группировка
+groups = np.unique(data['ch_id']) # получаем группы (по каналам)
+
+# нормализация
+normalized_eng = np.zeros(len(data))
+
+for g in groups:
+
+    mask = data['ch_id'] == g # булевая маска
+
+    group_data = data[mask]
+
+    count = len(group_data)
+
+    mean_eng = np.mean(group_data['eng'])
+    std_eng = np.std(group_data['eng'])
+
+    print(f'\nКанал {g}')
+    print(f'Количество: {count}')
+    print(f'Среднее: {mean_eng}')
+    print(f'Std: {std_eng}')
+
+    # z-score нормализация
+    if std_eng != 0:
+
+        normalized_eng[mask] = (
+            (group_data['eng'] - mean_eng) / std_eng
+        )
+
+# сохранение нормализованного массива
+np.save('normalized_51.npy', normalized_eng)
+
+
+
+# 4
+
+values = data['viewers']
+
+k = 3 # р-р окна
+
+cumsum = np.cumsum(values)
+
+# скольз ср
+moving_avg = (cumsum[k:] - cumsum[:-k]) / k
+
+# дополнение массива
+moving_avg = np.pad(moving_avg, (k, 0), mode='edge')
+
+# разница меж сосед зн
+diff = np.diff(values)
+
+print("\nDiff:")
+print(diff)
+
+
+
+# 5
+
+# призн 1
+viewer_quality = data['viewers'] / (data['bit'] + 1e-8) # 1e-8 - чтобы не было деления на 0
+
+# призн 2
+engagement_loss = data['eng'] / (data['drops'] + 1)
+
+# очистка
+viewer_quality[np.isnan(viewer_quality)] = 0
+viewer_quality[np.isinf(viewer_quality)] = 0
+
+engagement_loss[np.isnan(engagement_loss)] = 0
+engagement_loss[np.isinf(engagement_loss)] = 0
+
+print("\nНовые признаки созданы")
+
+
+
+# 6
+
+condition = data['eng'] > 70 # высокая вовлеченность
+
+results = []
+
+for g in groups:
+
+    # по группам
+    mask = (
+        (data['ch_id'] == g) &
+        (data['eng'] > 70)
+    )
+
+    if np.sum(mask) > 0:
+
+        # статистики
+        mean_val = np.mean(data['viewers'][mask])
+        median_val = np.median(data['viewers'][mask])
+        p90 = np.percentile(data['viewers'][mask], 90)
+
+        results.append([g, mean_val, median_val])
+
+        print(f'\nГруппа {g}')
+        print(f'Среднее: {mean_val}')
+        print(f'Медиана: {median_val}')
+        print(f'90 перцентиль: {p90}')
+
+
+
+# 7 - lag + анализ
+
+lag = np.roll(values, 1) # предыдущее зн
+
+delta = values - lag # разница
+
+delta[0] = 0 # обработка границы
+
+signs = np.sign(delta) # рост / паденение
+
+unique, counts = np.unique(signs, return_counts=True) # подсчет
+
+print("\nРаспределение знаков:")
+print(unique)
+print(counts)
+
+
+
+# 8 - iqr
+
+total_replaced = 0
+
+for g in groups:
+
+    mask = data['ch_id'] == g
+
+    values = data['eng'][mask] # взять значения
+
+    # квартили
+    q1 = np.percentile(values, 25)
+    q3 = np.percentile(values, 75)
+
+    iqr = q3 - q1 # iqr
+
+    # границы
+    low = q1 - 1.5 * iqr
+    high = q3 + 1.5 * iqr
+
+    # маски выброса
+    outliers = (values < low) | (values > high)
+
+    median = np.median(values) # медиана
+
+    replaced_count = np.sum(outliers)
+
+    total_replaced += replaced_count
+
+    # замена
+    values[outliers] = median
+
+    print(f'\nГруппа {g}')
+    print(f'Заменено выбросов: {replaced_count}')
+
+# общая доля измененных
+replace_percent = (total_replaced / len(data)) * 100
+
+print(f'\nОбщая доля измененных: {replace_percent:.2f}%')
+
+
+
+# 9
+
+# проверка логики
+invalid = (
+    (data['drops'] < 0) |
+    (data['drops'] > 100)
+)
+
+invalid_count = np.sum(invalid)
+
+invalid_percent = (invalid_count / len(data)) * 100
+
+print("\nНекорректных строк:", invalid_count)
+print("Процент:", invalid_percent)
+
+# исправление
+data['drops'] = np.where(
+    invalid,
+    0,
+    data['drops']
+)
+
+
+
+# 10
+
+# частотный анализ
+unique, counts = np.unique(
+    data['ch_id'],
+    return_counts=True
+)
+
+freq = counts / len(data)
+
+# редкие категории
+rare = unique[freq < 0.01]
+
+# объединение в OTHER
+data['ch_id'][
+    np.isin(data['ch_id'], rare)
+] = 0
+
+print("\nРедкие категории:")
+print(rare)
+
+
+# сохранение итогового массива
+np.save('final_51.npy', data)
